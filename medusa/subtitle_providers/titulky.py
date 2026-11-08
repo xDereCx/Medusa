@@ -450,11 +450,20 @@ class TitulkyProvider(Provider):
         r.raise_for_status()
         return r.text
 
-    def _cloud_remove(self, tid):
+    def _cloud_logout(self):
+        """Log out of premium.titulky.com, which empties the cloud as a side effect.
+
+        The cloud only holds added items for the duration of the login session, so logging
+        out (rather than removing TIDs one by one) is both simpler and the "intended" way to
+        clear it - and it means next time around we only add whatever's still missing (already
+        cached episodes are skipped before adding), never re-queuing what we already have.
+        """
         try:
-            self.session.post(PREMIUM_URL + '/changecloud.php', data={'titulkyId': tid, 'oper': 'del'}, timeout=10)
+            self.session.get(PREMIUM_URL + '/?action=logout', timeout=10)
         except Exception:
-            logger.warning('Could not remove %s from the titulky.com cloud, leaving it queued', tid)
+            logger.warning('Could not log out of the premium.titulky.com cloud')
+        finally:
+            self.cloud_logged_in = False
 
     def _fetch_season_via_cloud(self, show_id, season, lang, reference_release=None):
         """Bulk-fetch one language of a whole season through the premium cloud in one request,
@@ -466,6 +475,13 @@ class TitulkyProvider(Provider):
         tid_by_episode = self._cloud_list_season_tids(show_id, season, lang, reference_release)
         if not tid_by_episode:
             logger.debug('No cloud entries found for show %s season %s language %s', show_id, season, lang)
+            return
+
+        tid_by_episode = {episode: tid for episode, tid in tid_by_episode.items()
+                          if not self._get_cached_episode_path(show_id, season, episode, lang)}
+        if not tid_by_episode:
+            logger.debug('All episodes for show %s season %s language %s already cached, skipping cloud fetch',
+                        show_id, season, lang)
             return
 
         tid_to_episode = {tid: episode for episode, tid in tid_by_episode.items()}
@@ -489,6 +505,7 @@ class TitulkyProvider(Provider):
         except zipfile.BadZipFile:
             logger.warning('Cloud download for show %s season %s language %s was not a zip file, '
                            'first 500 bytes: %r', show_id, season, lang, r.content[:500])
+            self._cloud_logout()
             return
         with zf:
             names = zf.namelist()
@@ -513,10 +530,7 @@ class TitulkyProvider(Provider):
         logger.info('Cloud season fetch for show %s season %s language %s: %d/%d episodes retrieved',
                     show_id, season, lang, len(succeeded_tids), len(tids))
 
-        # we now have what succeeded cached locally; leave whatever failed (daily limit, etc.)
-        # queued in the cloud in case the same provider instance revisits this season later
-        for tid in succeeded_tids:
-            self._cloud_remove(tid)
+        self._cloud_logout()
 
     def _quota_path(self):
         return os.path.join(app.CACHE_DIR, 'titulky_download_quota.json')
