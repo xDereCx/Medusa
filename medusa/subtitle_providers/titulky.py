@@ -16,6 +16,8 @@ from babelfish import Language
 from guessit import guessit
 
 from medusa import app
+from medusa.indexers.config import INDEXER_TVDBV2
+from medusa.show.show import Show
 
 from requests import Session
 
@@ -95,7 +97,7 @@ class TitulkySubtitle(Subtitle):
     provider_name = 'titulky'
 
     def __init__(self, language, hearing_impaired, page_link, series, season, episode, title,
-                 year, sub_id, link_file, release, is_pack=False):
+                 year, sub_id, link_file, release, is_pack=False, series_tvdb_id=None):
         super(TitulkySubtitle, self).__init__(language, str(sub_id), hearing_impaired=hearing_impaired,
                                               page_link=page_link)
         self.series = series
@@ -107,6 +109,7 @@ class TitulkySubtitle(Subtitle):
         self.link_file = link_file
         self.release = release
         self.is_pack = is_pack
+        self.series_tvdb_id = series_tvdb_id
 
     def get_matches(self, video):
         matches = set()
@@ -245,7 +248,7 @@ class TitulkyProvider(Provider):
 
         return self._parse_search_results(r.text)
 
-    def query(self, series, season, episode, year=None, title=None):
+    def query(self, series, season, episode, year=None, title=None, series_tvdb_id=None):
         is_episode = series is not None
         subtitles = []
 
@@ -260,7 +263,8 @@ class TitulkyProvider(Provider):
                 subtitles.append(TitulkySubtitle(
                     result['language'], False, self.server_url + '/' + result['link_file'] + '.htm',
                     series, season, episode, result['title'], result['year'],
-                    result['sub_id'], result['link_file'], result['release'], is_pack=False))
+                    result['sub_id'], result['link_file'], result['release'], is_pack=False,
+                    series_tvdb_id=series_tvdb_id))
 
             # supplemental search for whole-season packs, which titulky.com uploaders
             # usually tag with just the season number instead of a specific episode
@@ -274,7 +278,8 @@ class TitulkyProvider(Provider):
                 subtitles.append(TitulkySubtitle(
                     result['language'], False, self.server_url + '/' + result['link_file'] + '.htm',
                     series, season, episode, result['title'], result['year'],
-                    result['sub_id'], result['link_file'], result['release'], is_pack=True))
+                    result['sub_id'], result['link_file'], result['release'], is_pack=True,
+                    series_tvdb_id=series_tvdb_id))
         else:
             search_title = self._normalize_title(title)
             for result in self._search(search_title):
@@ -292,7 +297,8 @@ class TitulkyProvider(Provider):
 
     def list_subtitles(self, video, languages):
         if isinstance(video, Episode):
-            subtitles = self.query(video.series, video.season, video.episode, video.year)
+            subtitles = self.query(video.series, video.season, video.episode, video.year,
+                                   series_tvdb_id=video.series_tvdb_id)
         else:
             subtitles = self.query(None, None, None, video.year, title=video.title)
 
@@ -465,7 +471,24 @@ class TitulkyProvider(Provider):
         finally:
             self.cloud_logged_in = False
 
-    def _fetch_season_via_cloud(self, show_id, season, lang, reference_release=None):
+    def _episodes_with_subtitle_on_disk(self, series_tvdb_id, season, lang):
+        """Episode numbers in this season that Medusa already has `lang` subtitles for on disk.
+
+        Our own season cache only tracks what *this provider* fetched through the cloud; other
+        episodes may already be satisfied some other way (manual download, a different provider,
+        a prior run). Checking Medusa's own per-episode subtitle tracking here avoids spending
+        cloud quota re-adding episodes that don't actually need anything.
+        """
+        if not series_tvdb_id:
+            return set()
+        show = Show.find_by_id(app.showList, INDEXER_TVDBV2, series_tvdb_id)
+        if not show:
+            return set()
+        opensubtitles_code = lang.opensubtitles
+        return {episode.episode for episode in show.get_all_episodes(season=season)
+               if opensubtitles_code in (episode.subtitles or [])}
+
+    def _fetch_season_via_cloud(self, show_id, season, lang, reference_release=None, series_tvdb_id=None):
         """Bulk-fetch one language of a whole season through the premium cloud in one request,
         caching each episode's subtitle to disk so later per-episode downloads are free.
 
@@ -477,8 +500,10 @@ class TitulkyProvider(Provider):
             logger.debug('No cloud entries found for show %s season %s language %s', show_id, season, lang)
             return
 
+        already_have = self._episodes_with_subtitle_on_disk(series_tvdb_id, season, lang)
         tid_by_episode = {episode: tid for episode, tid in tid_by_episode.items()
-                          if not self._get_cached_episode_path(show_id, season, episode, lang)}
+                          if episode not in already_have
+                          and not self._get_cached_episode_path(show_id, season, episode, lang)}
         if not tid_by_episode:
             logger.debug('All episodes for show %s season %s language %s already cached, skipping cloud fetch',
                         show_id, season, lang)
@@ -563,7 +588,8 @@ class TitulkyProvider(Provider):
                     if not cached_path and not self._season_attempted_today(show_id, subtitle.season,
                                                                             subtitle.language):
                         self._fetch_season_via_cloud(show_id, subtitle.season, subtitle.language,
-                                                     reference_release=subtitle.release)
+                                                     reference_release=subtitle.release,
+                                                     series_tvdb_id=subtitle.series_tvdb_id)
                         cached_path = self._get_cached_episode_path(show_id, subtitle.season, subtitle.episode,
                                                                      subtitle.language)
                     if cached_path:
