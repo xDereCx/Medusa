@@ -68,8 +68,10 @@ SUBTITLE_EXTENSIONS = ('.srt', '.sub', '.ass')
 #: in a single bulk request instead of one idown.php request per episode.
 PREMIUM_URL = 'https://premium.titulky.com'
 
-#: the show's internal numeric id, found as a link on any of its episodes' detail pages
-SHOW_ID_RE = re.compile(r'TV-Serial-[^"/]+-(?P<show_id>\d+)-S\d+\.htm', re.IGNORECASE)
+#: premium.titulky.com keys a show's "cloud" season listing by its IMDB id (numeric, no
+#: leading zeros, no "tt" prefix) - confirmed by cross-referencing an episode detail page's
+#: "serial"/season links, IMDB link and poster URL, which all use the same bare number.
+IMDB_ID_RE = re.compile(r'tt0*(?P<digits>\d+)$', re.IGNORECASE)
 
 #: cloud zip entries are named "<title> S01E05 (<tid>).srt"
 TID_FROM_FILENAME_RE = re.compile(r'\((?P<tid>\d+)\)\.\w+$')
@@ -97,7 +99,8 @@ class TitulkySubtitle(Subtitle):
     provider_name = 'titulky'
 
     def __init__(self, language, hearing_impaired, page_link, series, season, episode, title,
-                 year, sub_id, link_file, release, is_pack=False, series_tvdb_id=None):
+                 year, sub_id, link_file, release, is_pack=False, series_tvdb_id=None,
+                 series_imdb_id=None):
         super(TitulkySubtitle, self).__init__(language, str(sub_id), hearing_impaired=hearing_impaired,
                                               page_link=page_link)
         self.series = series
@@ -110,6 +113,7 @@ class TitulkySubtitle(Subtitle):
         self.release = release
         self.is_pack = is_pack
         self.series_tvdb_id = series_tvdb_id
+        self.series_imdb_id = series_imdb_id
 
     def get_matches(self, video):
         matches = set()
@@ -154,7 +158,6 @@ class TitulkyProvider(Provider):
         self.logged_in = False
         self.cloud_logged_in = False
         self.session = None
-        self._show_id_cache = {}
 
     def initialize(self):
         self.session = Session()
@@ -248,7 +251,8 @@ class TitulkyProvider(Provider):
 
         return self._parse_search_results(r.text)
 
-    def query(self, series, season, episode, year=None, title=None, series_tvdb_id=None):
+    def query(self, series, season, episode, year=None, title=None, series_tvdb_id=None,
+             series_imdb_id=None):
         is_episode = series is not None
         subtitles = []
 
@@ -264,7 +268,7 @@ class TitulkyProvider(Provider):
                     result['language'], False, self.server_url + '/' + result['link_file'] + '.htm',
                     series, season, episode, result['title'], result['year'],
                     result['sub_id'], result['link_file'], result['release'], is_pack=False,
-                    series_tvdb_id=series_tvdb_id))
+                    series_tvdb_id=series_tvdb_id, series_imdb_id=series_imdb_id))
 
             # supplemental search for whole-season packs, which titulky.com uploaders
             # usually tag with just the season number instead of a specific episode
@@ -279,7 +283,7 @@ class TitulkyProvider(Provider):
                     result['language'], False, self.server_url + '/' + result['link_file'] + '.htm',
                     series, season, episode, result['title'], result['year'],
                     result['sub_id'], result['link_file'], result['release'], is_pack=True,
-                    series_tvdb_id=series_tvdb_id))
+                    series_tvdb_id=series_tvdb_id, series_imdb_id=series_imdb_id))
         else:
             search_title = self._normalize_title(title)
             for result in self._search(search_title):
@@ -298,7 +302,8 @@ class TitulkyProvider(Provider):
     def list_subtitles(self, video, languages):
         if isinstance(video, Episode):
             subtitles = self.query(video.series, video.season, video.episode, video.year,
-                                   series_tvdb_id=video.series_tvdb_id)
+                                   series_tvdb_id=video.series_tvdb_id,
+                                   series_imdb_id=video.series_imdb_id)
         else:
             subtitles = self.query(None, None, None, video.year, title=video.title)
 
@@ -355,17 +360,12 @@ class TitulkyProvider(Provider):
 
         self.cloud_logged_in = True
 
-    def _find_show_id(self, series, link_file):
-        """Find titulky.com's internal numeric show id by following a known episode's detail page."""
-        if series in self._show_id_cache:
-            return self._show_id_cache[series]
-
-        r = self.session.get('{}/{}.htm'.format(self.server_url, link_file), timeout=10)
-        r.raise_for_status()
-        match = SHOW_ID_RE.search(r.text)
-        show_id = match.group('show_id') if match else None
-        self._show_id_cache[series] = show_id
-        return show_id
+    def _premium_show_id(self, series_imdb_id):
+        """Convert a "ttXXXXXXX" IMDB id into the bare numeric id premium.titulky.com uses
+        to key a show's cloud season listing (confirmed against a real episode detail page:
+        its IMDB link, poster URL and "serial" season links all use this same bare number)."""
+        match = IMDB_ID_RE.match(series_imdb_id or '')
+        return match.group('digits') if match else None
 
     def _season_cache_dir(self, show_id, season):
         cache_dir = os.path.join(app.CACHE_DIR, 'titulky_season_cache', show_id, str(season))
@@ -417,8 +417,8 @@ class TitulkyProvider(Provider):
         sourced consistently across episodes. Ties, or no source match at all, fall back to the
         most recently uploaded candidate.
         """
-        r = self.session.post(PREMIUM_URL + '/', data={
-            'action': 'serial', 'origin': 'titulkydetail', 'step': str(season), 'id': show_id,
+        r = self.session.get(PREMIUM_URL + '/', params={
+            'action': 'serial', 'step': str(season), 'id': show_id,
         }, timeout=15)
         r.raise_for_status()
         content = r.text
@@ -581,7 +581,7 @@ class TitulkyProvider(Provider):
     def download_subtitle(self, subtitle):
         if subtitle.series and subtitle.season and subtitle.episode:
             try:
-                show_id = self._find_show_id(subtitle.series, subtitle.link_file)
+                show_id = self._premium_show_id(subtitle.series_imdb_id)
                 if show_id:
                     cached_path = self._get_cached_episode_path(show_id, subtitle.season, subtitle.episode,
                                                                  subtitle.language)
