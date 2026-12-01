@@ -100,7 +100,7 @@ class TitulkySubtitle(Subtitle):
 
     def __init__(self, language, hearing_impaired, page_link, series, season, episode, title,
                  year, sub_id, link_file, release, is_pack=False, series_tvdb_id=None,
-                 series_imdb_id=None):
+                 series_imdb_id=None, is_cloud_only=False):
         super(TitulkySubtitle, self).__init__(language, str(sub_id), hearing_impaired=hearing_impaired,
                                               page_link=page_link)
         self.series = series
@@ -114,6 +114,11 @@ class TitulkySubtitle(Subtitle):
         self.is_pack = is_pack
         self.series_tvdb_id = series_tvdb_id
         self.series_imdb_id = series_imdb_id
+        #: True for a placeholder standing in for an episode the regular www.titulky.com
+        #: fulltext search missed entirely, found only via the premium cloud listing (see
+        #: TitulkyProvider._cloud_fallback_subtitles). Has no real sub_id/page_link to fall
+        #: back to, so download_subtitle() must not attempt the normal idown.php flow for it.
+        self.is_cloud_only = is_cloud_only
 
     def get_matches(self, video):
         matches = set()
@@ -304,10 +309,49 @@ class TitulkyProvider(Provider):
             subtitles = self.query(video.series, video.season, video.episode, video.year,
                                    series_tvdb_id=video.series_tvdb_id,
                                    series_imdb_id=video.series_imdb_id)
-        else:
-            subtitles = self.query(None, None, None, video.year, title=video.title)
+            subtitles = [s for s in subtitles if s.language in languages]
+            missing_languages = set(languages) - {s.language for s in subtitles}
+            if missing_languages:
+                subtitles += self._cloud_fallback_subtitles(video, missing_languages)
+            return subtitles
 
+        subtitles = self.query(None, None, None, video.year, title=video.title)
         return [s for s in subtitles if s.language in languages]
+
+    def _cloud_fallback_subtitles(self, video, languages):
+        """Catch episodes the regular www.titulky.com fulltext search misses entirely (returns
+        zero results, not just a low score) but that do have a subtitle queued on the premium
+        cloud - confirmed to happen for newly-uploaded episodes that have not made it into the
+        main search index yet. Without this, _fetch_season_via_cloud() never gets a chance to
+        run for such an episode at all, since it was previously only triggered from inside
+        download_subtitle(), which subliminal only calls on a candidate list_subtitles() itself
+        already returned.
+        """
+        show_id = self._premium_show_id(video.series_imdb_id)
+        if not show_id:
+            return []
+
+        results = []
+        for language in languages:
+            try:
+                if not self._get_cached_episode_path(show_id, video.season, video.episode, language) \
+                        and not self._season_attempted_today(show_id, video.season, language):
+                    self._fetch_season_via_cloud(show_id, video.season, language,
+                                                 series_tvdb_id=video.series_tvdb_id)
+            except Exception:
+                logger.warning('Cloud fallback search failed for %s S%sE%s', video.series,
+                               video.season, video.episode, exc_info=True)
+                continue
+
+            if self._get_cached_episode_path(show_id, video.season, video.episode, language):
+                title = '{} S{:02d}E{:02d}'.format(video.series, video.season, video.episode)
+                results.append(TitulkySubtitle(
+                    language, False, None, video.series, video.season, video.episode, title,
+                    video.year, 'cloud-{}-{}-{}-{}'.format(show_id, video.season, video.episode,
+                                                           language.alpha2),
+                    None, title, is_pack=False, series_tvdb_id=video.series_tvdb_id,
+                    series_imdb_id=video.series_imdb_id, is_cloud_only=True))
+        return results
 
     def _get_download_page(self, sub_id, referer, code=None):
         if code is None:
@@ -599,6 +643,12 @@ class TitulkyProvider(Provider):
             except Exception:
                 logger.warning('Cloud season fetch failed for %s, falling back to single download',
                                subtitle.series, exc_info=True)
+
+        if subtitle.is_cloud_only:
+            logger.warning('Cloud-only subtitle %s for %s S%sE%s is no longer cached and has no '
+                           'direct download fallback, skipping', subtitle.sub_id, subtitle.series,
+                           subtitle.season, subtitle.episode)
+            return
 
         used = self._read_quota_count()
         if used >= self.DAILY_DOWNLOAD_LIMIT:
